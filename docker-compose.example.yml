@@ -1,0 +1,25 @@
+# Minimal example: victron2mqtt next to a local Mosquitto broker.
+# VICTRON_MAC and VICTRON_KEY go in a .env file next to this one.
+# The host must run BlueZ (bluetoothd); the container talks to it over D-Bus.
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    command: mosquitto -c /mosquitto-no-auth.conf
+    ports:
+      - "127.0.0.1:1883:1883"
+
+  victron2mqtt:
+    image: ghcr.io/bricegomis/victron2mqtt:latest
+    restart: unless-stopped
+    network_mode: host            # Bluetooth through the host's D-Bus
+    volumes:
+      - /run/dbus:/run/dbus
+    depends_on:
+      - mosquitto
+    environment:
+      VICTRON_MAC: "${VICTRON_MAC}"
+      VICTRON_KEY: "${VICTRON_KEY}"
+      MQTT_HOST: "localhost"      # host network: broker reached via its published port
+      MQTT_PORT: "1883"
+      MQTT_BASE_TOPIC: "victron/smartshunt"
+      PUBLISH_INTERVAL: "10"

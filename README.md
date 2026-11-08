@@ -1,61 +1,106 @@
-# victron2mqtt — SmartShunt BLE to MQTT bridge
+# victron2mqtt
 
-Publishes Victron SmartShunt data (voltage, current, SOC, etc.) from Bluetooth LE "Instant Readout" frames to MQTT.
+Bridge Victron SmartShunt (Bluetooth LE « Instant Readout ») → MQTT.
 
-## Setup
+Écoute les annonces BLE du SmartShunt, les déchiffre avec la clé VictronConnect et publie
+toutes les valeurs décodées (tension, courant, SOC, etc.) sur MQTT.
 
-### 1. Find your SmartShunt MAC address
+## Image Docker
 
-```bash
-# On the Raspberry Pi, scan for nearby BLE devices
-sudo bluetoothctl
-# In the prompt:
-# > scan on
-# > devices
-# Look for your SmartShunt in the list (usually shows "Victron" or device name)
+L'image est construite par GitHub Actions (`.github/workflows/docker.yml`) pour `linux/arm64` et `linux/amd64`, et publiée sur GHCR :
+
+```
+ghcr.io/bricegomis/victron2mqtt
 ```
 
-Or use `hcitool`:
+| Tag | Quand |
+|-----|-------|
+| `latest` | Chaque push sur `main` |
+| `sha-xxxxxxx` | Chaque build (permet un retour arrière) |
+| `1.2.3`, `1.2` | Tag git `v1.2.3` |
+
+Utilisation : voir [`docker-compose.example.yml`](docker-compose.example.yml). Le conteneur doit tourner
+en `network_mode: host` avec `/run/dbus` monté, pour parler à BlueZ (`bluetoothd`) sur l'hôte.
+
+Mise à jour :
+
+```bash
+sudo docker compose pull victron2mqtt && sudo docker compose up -d victron2mqtt
+```
+
+Publier une version : `git tag v1.2.3 && git push origin v1.2.3`.
+
+Build local (développement) : `docker build -t victron2mqtt .`
+
+Ce dépôt est intégré comme sous-module dans [homebox](https://github.com/bricegomis/homebox) (`projects/victron2mqtt`).
+
+## Mise en place
+
+### 1. Trouver l'adresse MAC du SmartShunt
+
+```bash
+# Sur le Raspberry Pi, scanner les appareils BLE à proximité
+sudo bluetoothctl
+# Dans le prompt :
+# > scan on
+# > devices
+# Chercher le SmartShunt dans la liste (souvent « Victron » ou le nom de l'appareil)
+```
+
+Ou avec `hcitool` :
 ```bash
 sudo hcitool lescan
 ```
 
-Note the MAC address (e.g., `AA:BB:CC:DD:EE:FF`).
+Noter l'adresse MAC (ex. `AA:BB:CC:DD:EE:FF`).
 
-### 2. Get the encryption key from VictronConnect
+### 2. Récupérer la clé de chiffrement dans VictronConnect
 
-1. Install **VictronConnect** on your phone or computer (iOS, Android, Windows, macOS).
-2. Pair your SmartShunt via Bluetooth.
-3. In VictronConnect, go to: Settings → Bluetooth → [Your SmartShunt] → Encryption key.
-4. Copy the 32-character hex key (e.g., `0123456789abcdef0123456789abcdef`).
+1. Installer **VictronConnect** (iOS, Android, Windows, macOS).
+2. Appairer le SmartShunt en Bluetooth.
+3. Dans VictronConnect : Paramètres → Bluetooth → [SmartShunt] → Clé de chiffrement.
+4. Copier la clé hexadécimale de 32 caractères (ex. `0123456789abcdef0123456789abcdef`).
 
-If you cannot find the key:
-- Ensure your SmartShunt is running firmware v3.13+.
-- Check the device's actual Bluetooth name; it may differ from the friendly name.
+Si la clé est introuvable :
+- Vérifier que le firmware du SmartShunt est en v3.13 ou plus.
+- Vérifier le nom Bluetooth réel de l'appareil, qui peut différer du nom affiché.
 
-### 3. Configure `.env`
+### 3. Configurer `.env`
 
 ```bash
 VICTRON_MAC=AA:BB:CC:DD:EE:FF
 VICTRON_KEY=0123456789abcdef0123456789abcdef
 ```
 
-### 4. Verify Bluetooth is enabled
+### 4. Vérifier que le Bluetooth est actif
 
-The container needs access to the host's D-Bus and BlueZ:
+Le conteneur utilise le D-Bus et BlueZ de l'hôte :
 ```bash
 sudo systemctl status bluetooth
-sudo systemctl start bluetooth     # if not running
+sudo systemctl start bluetooth     # s'il n'est pas lancé
 ```
 
-## MQTT topics
+## Variables d'environnement
 
-Once running, the SmartShunt publishes to:
-- `victron/smartshunt/state` — JSON dump of all decoded values
-- `victron/smartshunt/<field>` — individual fields (e.g., `voltage`, `current`, `soc`)
-- `victron/smartshunt/status` — `online` / `offline` (retained)
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `VICTRON_MAC` | — (obligatoire) | Adresse BLE du SmartShunt |
+| `VICTRON_KEY` | — (obligatoire) | Clé de chiffrement (32 hex) |
+| `MQTT_HOST` | `localhost` | Broker MQTT |
+| `MQTT_PORT` | `1883` | Port MQTT |
+| `MQTT_USER` / `MQTT_PASS` | — | Authentification MQTT (optionnelle) |
+| `MQTT_BASE_TOPIC` | `victron/smartshunt` | Préfixe des topics |
+| `PUBLISH_INTERVAL` | `10` | Intervalle minimal entre deux publications (s) |
 
-Example state:
+## Topics MQTT
+
+- `victron/smartshunt/state` — JSON de toutes les valeurs décodées
+- `victron/smartshunt/<champ>` — champs individuels (ex. `voltage`, `current`, `soc`)
+- `victron/smartshunt/status` — `online` / `offline` (Last Will)
+
+Tous sont publiés en **retained**.
+
+Exemple de `state` :
 ```json
 {
   "voltage": 48.2,
@@ -67,18 +112,27 @@ Example state:
 }
 ```
 
-## Troubleshooting
+## Healthcheck
 
-**Bridge sees no SmartShunt:**
-- Check `VICTRON_MAC` is correct (case-insensitive, colons or dashes).
-- Ensure SmartShunt is in range and powered on.
-- Check Bluetooth is enabled: `bluetoothctl show`.
-- Inspect logs: `docker compose logs victron2mqtt`.
+`healthcheck.py`, déclaré dans le Dockerfile (`HEALTHCHECK`) : le conteneur est sain si
+`victron/smartshunt/status` vaut `online`. Pour le lancer à la main :
 
-**"Decoding impossible (clé incorrecte ?)":**
-- Verify `VICTRON_KEY` matches VictronConnect.
-- Key format must be 32 hex characters; no spaces or dashes.
+```bash
+sudo docker exec victron2mqtt python healthcheck.py; echo "exit=$?"
+```
 
-**No MQTT connection:**
-- Check `MQTT_HOST` and `MQTT_PORT` (defaults: `localhost:1883`).
-- Verify Mosquitto is running: `docker compose ps mosquitto`.
+## Dépannage
+
+**Le bridge ne voit pas le SmartShunt :**
+- Vérifier `VICTRON_MAC` (insensible à la casse, `:` ou `-` acceptés).
+- Vérifier que le SmartShunt est allumé et à portée.
+- Vérifier que le Bluetooth est actif : `bluetoothctl show`.
+- Consulter les logs : `docker compose logs victron2mqtt`.
+
+**« Décodage impossible (clé incorrecte ?) » :**
+- Vérifier que `VICTRON_KEY` correspond à VictronConnect.
+- La clé fait 32 caractères hexadécimaux, sans espace ni tiret.
+
+**Pas de connexion MQTT :**
+- Vérifier `MQTT_HOST` et `MQTT_PORT` (défaut : `localhost:1883`).
+- Vérifier que Mosquitto tourne : `docker compose ps mosquitto`.

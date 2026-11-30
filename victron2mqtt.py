@@ -6,6 +6,7 @@ VictronConnect et publie toutes les valeurs décodées sur MQTT.
 """
 import asyncio
 import json
+import logging
 import os
 import time
 from enum import Enum
@@ -29,6 +30,19 @@ MQTT_USER = os.environ.get("MQTT_USER")
 MQTT_PASS = os.environ.get("MQTT_PASS")
 BASE = os.environ.get("MQTT_BASE_TOPIC", "victron/smartshunt").rstrip("/")
 INTERVAL = float(os.environ.get("PUBLISH_INTERVAL", "10"))  # secondes
+# Une ligne de résumé dans les logs toutes les N secondes (0 = jamais)
+LOG_SUMMARY_INTERVAL = float(os.environ.get("LOG_SUMMARY_INTERVAL", "3600"))
+# Délai sans donnée avant de signaler la perte du SmartShunt
+STALE_AFTER = float(os.environ.get("STALE_AFTER", "300"))
+# Intervalle minimal entre deux logs d'une même erreur répétée
+ERROR_LOG_INTERVAL = 300.0
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("victron2mqtt")
 
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="victron2mqtt")
 if MQTT_USER:
@@ -37,15 +51,30 @@ client.will_set(f"{BASE}/status", "offline", retain=True)
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
+    if reason_code.is_failure:
+        log.warning("Connexion MQTT refusée : %s", reason_code)
+        return
+    log.info("Connecté au broker MQTT %s:%s", MQTT_HOST, MQTT_PORT)
     # Publié à chaque (re)connexion, une fois la connexion réellement établie
     client.publish(f"{BASE}/status", "online", retain=True)
 
 
+def on_disconnect(client, userdata, flags, reason_code, properties):
+    log.warning("Déconnecté du broker MQTT : %s", reason_code)
+
+
 client.on_connect = on_connect
+client.on_disconnect = on_disconnect
 client.connect_async(MQTT_HOST, MQTT_PORT)
 client.loop_start()
 
 last_pub = 0.0
+last_data = None
+published_since_summary = 0
+last_summary = time.time()
+stale = True  # pas encore de donnée reçue
+decode_errors = 0
+last_error_log = 0.0
 
 
 def to_json_value(v):
@@ -70,7 +99,8 @@ def decode(raw: bytes) -> dict:
 
 
 def on_adv(device, adv):
-    global last_pub
+    global last_pub, last_data, published_since_summary, stale
+    global decode_errors, last_error_log
     if norm_mac(device.address) != MAC:
         return
     raw = adv.manufacturer_data.get(VICTRON_ID)
@@ -82,30 +112,62 @@ def on_adv(device, adv):
     try:
         data = decode(raw)
     except Exception as e:
-        print(f"Décodage impossible (clé incorrecte ?) : {e}", flush=True)
+        # Une annonce BLE arrive plusieurs fois par seconde : on limite les logs
+        decode_errors += 1
+        if now - last_error_log >= ERROR_LOG_INTERVAL:
+            log.error("Décodage impossible (clé incorrecte ?) : %s [%d erreur(s)]",
+                      e, decode_errors)
+            last_error_log = now
+            decode_errors = 0
         return
+    if stale:
+        log.info("SmartShunt %s reçu (rssi %s)", MAC, adv.rssi)
+        stale = False
     last_pub = now
     data["rssi"] = adv.rssi
     data["ts"] = int(now)
     client.publish(f"{BASE}/state", json.dumps(data), retain=True)
     for k, v in data.items():
         client.publish(f"{BASE}/{k}", "" if v is None else str(v), retain=True)
-    print(json.dumps(data), flush=True)
+    last_data = data
+    published_since_summary += 1
+    log.debug("%s", json.dumps(data))
+
+
+async def watchdog():
+    """Résumé périodique et détection de perte du SmartShunt."""
+    global last_summary, published_since_summary, stale
+    while True:
+        await asyncio.sleep(30)
+        now = time.time()
+        if not stale and last_pub and now - last_pub > STALE_AFTER:
+            log.warning("Aucune donnée du SmartShunt depuis %d s", now - last_pub)
+            stale = True
+        if LOG_SUMMARY_INTERVAL > 0 and now - last_summary >= LOG_SUMMARY_INTERVAL:
+            if last_data is not None:
+                log.info("%d publication(s) depuis le dernier résumé, dernière : %s",
+                         published_since_summary, json.dumps(last_data))
+            else:
+                log.info("Aucune donnée publiée depuis le démarrage")
+            published_since_summary = 0
+            last_summary = now
 
 
 async def main():
     scanner = BleakScanner(detection_callback=on_adv)
     # Au démarrage du Pi, l'adaptateur peut ne pas être encore allumé : on réessaie
+    retries = 0
     while True:
         try:
             await scanner.start()
             break
         except BleakError as e:
-            print(f"Bluetooth indisponible ({e}), nouvel essai dans 10 s", flush=True)
+            if retries % 30 == 0:  # au plus un log toutes les 5 min
+                log.warning("Bluetooth indisponible (%s), nouvel essai toutes les 10 s", e)
+            retries += 1
             await asyncio.sleep(10)
-    print(f"Scan BLE démarré, attente du SmartShunt {MAC}", flush=True)
-    while True:
-        await asyncio.sleep(3600)
+    log.info("Scan BLE démarré, attente du SmartShunt %s", MAC)
+    await watchdog()
 
 
 if __name__ == "__main__":

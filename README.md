@@ -91,6 +91,17 @@ sudo systemctl start bluetooth     # s'il n'est pas lancé
 | `MQTT_USER` / `MQTT_PASS` | — | Authentification MQTT (optionnelle) |
 | `MQTT_BASE_TOPIC` | `victron/smartshunt` | Préfixe des topics |
 | `PUBLISH_INTERVAL` | `10` | Intervalle minimal entre deux publications (s) |
+| `LOG_LEVEL` | `INFO` | `DEBUG` pour logger chaque mesure publiée, `WARNING` pour ne garder que les problèmes |
+| `LOG_SUMMARY_INTERVAL` | `3600` | Une ligne de résumé (nb de publications + dernière mesure) toutes les N s ; `0` pour désactiver |
+| `STALE_AFTER` | `300` | Avertit si aucune donnée du SmartShunt depuis N s |
+
+## Logs
+
+En `INFO` (défaut), le service ne logge que les événements utiles : démarrage, connexion/déconnexion
+MQTT, première réception du SmartShunt, perte du signal, erreurs (limitées à une ligne toutes les
+5 min si elles se répètent) et un résumé par heure. Les mesures elles-mêmes ne sont loggées qu'en `DEBUG`.
+
+L'exemple `docker-compose.example.yml` borne aussi la taille des logs Docker (`max-size`/`max-file`).
 
 ## Topics MQTT
 

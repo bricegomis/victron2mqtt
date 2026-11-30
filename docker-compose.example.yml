@@ -16,6 +16,11 @@ services:
       - /run/dbus:/run/dbus
     depends_on:
       - mosquitto
+    logging:                      # bounded logs (~30 MB max)
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       VICTRON_MAC: "${VICTRON_MAC}"
       VICTRON_KEY: "${VICTRON_KEY}"
@@ -23,3 +28,4 @@ services:
       MQTT_PORT: "1883"
       MQTT_BASE_TOPIC: "victron/smartshunt"
       PUBLISH_INTERVAL: "10"
+      LOG_LEVEL: "INFO"           # DEBUG = log every published reading

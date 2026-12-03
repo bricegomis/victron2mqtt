@@ -126,7 +126,24 @@ Exemple de `state` :
 ## Healthcheck
 
 `healthcheck.py`, déclaré dans le Dockerfile (`HEALTHCHECK`) : le conteneur est sain si
-`victron/smartshunt/status` vaut `online`. Pour le lancer à la main :
+les deux conditions sont vraies :
+
+- `victron/smartshunt/status` vaut `online` ;
+- `victron/smartshunt/ts` (horodatage de la dernière mesure publiée) date de moins de
+  `HEALTHCHECK_MAX_AGE` secondes.
+
+La seconde condition détecte un scan BLE figé : le process reste connecté à MQTT (donc
+`status` reste `online`) mais ne publie plus rien. Avec le `HEALTHCHECK` du Dockerfile
+(60 s × 3 essais), le conteneur passe `unhealthy` environ 3 min après la dernière mesure,
+et un `autoheal` éventuel le redémarre. Si le blocage vient de BlueZ sur l'hôte, redémarrer
+le conteneur ne suffit pas : il faut redémarrer `bluetooth` sur l'hôte.
+
+| Variable              | Défaut | Rôle |
+|-----------------------|--------|------|
+| `HEALTHCHECK_MAX_AGE` | `60`   | Âge maximal de `ts`, en secondes ; `0` = ne vérifier que `status` |
+| `HEALTHCHECK_TIMEOUT` | `5`    | Attente maximale des messages retained, en secondes |
+
+Pour le lancer à la main :
 
 ```bash
 sudo docker exec victron2mqtt python healthcheck.py; echo "exit=$?"

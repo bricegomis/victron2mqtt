@@ -13,6 +13,8 @@ from enum import Enum
 
 import paho.mqtt.client as mqtt
 from bleak import BleakScanner
+from bleak.args.bluez import OrPattern
+from bleak.assigned_numbers import AdvertisementDataType
 from bleak.exc import BleakError
 from victron_ble.devices import detect_device_type
 
@@ -34,6 +36,13 @@ INTERVAL = float(os.environ.get("PUBLISH_INTERVAL", "10"))  # secondes
 LOG_SUMMARY_INTERVAL = float(os.environ.get("LOG_SUMMARY_INTERVAL", "3600"))
 # Délai sans donnée avant de signaler la perte du SmartShunt
 STALE_AFTER = float(os.environ.get("STALE_AFTER", "300"))
+# "active" (défaut) ou "passive". En actif, BlueZ arrête et relance le scan toutes
+# les ~10 s (fin de la découverte LE) : sur un Raspberry Pi 3, qui perd des octets
+# sur l'UART du Bluetooth intégré, une réponse perdue à ces commandes bloque hci0.
+# Le passif (AdvertisementMonitor, bluetoothd lancé avec --experimental) scanne
+# en continu sans relance, et ne demande pas de scan response (2x moins de trafic).
+# Si BlueZ ne le permet pas, on retombe sur l'actif.
+SCAN_MODE = os.environ.get("SCAN_MODE", "active").strip().lower()
 # Intervalle minimal entre deux logs d'une même erreur répétée
 ERROR_LOG_INTERVAL = 300.0
 
@@ -153,8 +162,20 @@ async def watchdog():
             last_summary = now
 
 
+def make_scanner(mode: str) -> BleakScanner:
+    if mode == "passive":
+        # Données constructeur Victron (company ID 0x02E1, little-endian) + trame
+        # Instant Readout (0x10) : BlueZ ne nous remonte que ces annonces.
+        pattern = OrPattern(0, AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
+                            VICTRON_ID.to_bytes(2, "little") + b"\x10")
+        return BleakScanner(detection_callback=on_adv, scanning_mode="passive",
+                            bluez={"or_patterns": [pattern]})
+    return BleakScanner(detection_callback=on_adv)
+
+
 async def main():
-    scanner = BleakScanner(detection_callback=on_adv)
+    mode = SCAN_MODE if SCAN_MODE in ("active", "passive") else "active"
+    scanner = make_scanner(mode)
     # Au démarrage du Pi, l'adaptateur peut ne pas être encore allumé : on réessaie
     retries = 0
     while True:
@@ -162,11 +183,16 @@ async def main():
             await scanner.start()
             break
         except BleakError as e:
+            if mode == "passive" and "experimental" in str(e):
+                log.warning("Scan passif impossible (%s) : repli sur le scan actif", e)
+                mode = "active"
+                scanner = make_scanner(mode)
+                continue
             if retries % 30 == 0:  # au plus un log toutes les 5 min
                 log.warning("Bluetooth indisponible (%s), nouvel essai toutes les 10 s", e)
             retries += 1
             await asyncio.sleep(10)
-    log.info("Scan BLE démarré, attente du SmartShunt %s", MAC)
+    log.info("Scan BLE %s démarré, attente du SmartShunt %s", mode, MAC)
     await watchdog()
 
 

@@ -92,6 +92,7 @@ sudo systemctl start bluetooth     # s'il n'est pas lancé
 | `MQTT_BASE_TOPIC` | `victron/smartshunt` | Préfixe des topics |
 | `PUBLISH_INTERVAL` | `10` | Intervalle minimal entre deux publications (s) |
 | `LOG_LEVEL` | `INFO` | `DEBUG` pour logger chaque mesure publiée, `WARNING` pour ne garder que les problèmes |
+| `SCAN_MODE` | `active` | `passive` : scan BLE passif continu, recommandé sur Raspberry Pi 3 (voir ci-dessous). Repli automatique sur `active` si BlueZ ne le permet pas |
 | `LOG_SUMMARY_INTERVAL` | `3600` | Une ligne de résumé (nb de publications + dernière mesure) toutes les N s ; `0` pour désactiver |
 | `STALE_AFTER` | `300` | Avertit si aucune donnée du SmartShunt depuis N s |
 
@@ -164,3 +165,22 @@ sudo docker exec victron2mqtt python healthcheck.py; echo "exit=$?"
 **Pas de connexion MQTT :**
 - Vérifier `MQTT_HOST` et `MQTT_PORT` (défaut : `localhost:1883`).
 - Vérifier que Mosquitto tourne : `docker compose ps mosquitto`.
+
+## Scan passif (`SCAN_MODE=passive`)
+
+En scan actif, BlueZ arrête et relance la découverte LE toutes les ~10 s. Sur le Bluetooth intégré du
+Raspberry Pi 3 (puce reliée en UART, qui perd des octets : `oe:` dans `/proc/tty/driver/ttyAMA`,
+`Frame reassembly failed` dans `journalctl -k`), une réponse perdue à l'une de ces commandes bloque
+`hci0` (`command 0x200c tx timeout`, puis `Unable to disable scanning: -16`) jusqu'à un reset HCI.
+
+Le scan passif passe par `org.bluez.AdvertisementMonitor1` : scan continu sans relance, et sans
+scan response (deux fois moins de trafic). Il faut lancer `bluetoothd` avec `--experimental` :
+
+```bash
+sudo mkdir -p /etc/systemd/system/bluetooth.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/libexec/bluetooth/bluetoothd --experimental\n' \
+  | sudo tee /etc/systemd/system/bluetooth.service.d/experimental.conf
+sudo systemctl daemon-reload && sudo systemctl restart bluetooth
+```
+
+Au démarrage, le log indique `Scan BLE passive démarré` (ou le repli sur l'actif).
